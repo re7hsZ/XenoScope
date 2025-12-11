@@ -4,13 +4,11 @@
 <head>
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
-    <title>HGT-Detector: Horizontal Gene Transfer Detection Tool</title>
+    <title>XenoScope: Foreign Gene Detection with HMM</title>
     <link rel="stylesheet" href="{{ url_for('static', filename='css/style.css') }}">
-    <!-- Google Fonts for Scientific/Modern Look -->
     <link
         href="https://fonts.googleapis.com/css2?family=Roboto:wght@300;400;500;700&family=Montserrat:wght@400;600&display=swap"
         rel="stylesheet">
-    <!-- Chart.js for Visualizations -->
     <script src="https://cdn.jsdelivr.net/npm/chart.js"></script>
 </head>
 
@@ -18,16 +16,44 @@
 
     <header class="main-header">
         <div class="container">
-            <h1>HGT-Detector</h1>
-            <p class="subtitle">Horizontal Gene Transfer Detection using Hidden Markov Models</p>
+            <h1>XenoScope</h1>
+            <p class="subtitle">Foreign Gene Detection using Hidden Markov Models</p>
         </div>
     </header>
 
     <main class="container">
+        <!-- Project Description -->
+        <section class="card">
+            <div class="card-header">
+                <h2>About This Tool</h2>
+            </div>
+            <div class="card-body">
+                <p>
+                    <strong>Horizontal Gene Transfer (HGT)</strong> is a major evolutionary force in microbial
+                    genomes. Foreign genes often have different codon usage patterns compared to native genes.
+                </p>
+                <p>
+                    This tool uses a <strong>2-state Hidden Markov Model</strong> to classify genes as
+                    <span class="host-value">Host</span> or <span class="foreign-value">Foreign</span> based on:
+                </p>
+                <ul>
+                    <li><strong>GC Content:</strong> Overall G+C ratio, reflects genomic signature</li>
+                    <li><strong>GC3 Content:</strong> G+C at third codon position, more variable</li>
+                    <li><strong>RSCU:</strong> Relative Synonymous Codon Usage for 61 codons</li>
+                    <li><strong>Amino Acid Composition:</strong> Frequency of 20 amino acids</li>
+                    <li><strong>Disorder Ratio:</strong> Proportion of disorder-promoting AAs (P,E,S,Q,K)</li>
+                    <li><strong>Dinucleotide Frequencies:</strong> Relative abundance of 16 dinucleotides (e.g., CpG
+                        bias)</li>
+                </ul>
+                <p>These 100+ raw features are reduced via <strong>PCA</strong> to capture the main axes of variation
+                    before HMM classification.</p>
+            </div>
+        </section>
+
         <!-- Control Panel Section -->
         <section id="control-panel" class="card">
             <div class="card-header">
-                <h2>Analysis Configuration</h2>
+                <h2>Upload Sequences</h2>
             </div>
             <div class="card-body">
 
@@ -56,19 +82,6 @@
                     </div>
                 </div>
 
-                <!-- Evolutionary Model Selection -->
-                <div class="form-group">
-                    <label for="model-select">Select Evolutionary Distance Model <span class="info-icon"
-                            title="Choose the biological context for the analysis">ⓘ</span></label>
-                    <select id="model-select">
-                        <option value="near">Near Range Transfer (e.g., Bacteria-to-Bacteria)</option>
-                        <option value="moderate">Moderate Range Transfer (e.g., Soil Bacteria-to-Host)</option>
-                        <option value="distant">Distant Transfer (e.g., Eukaryote-to-Bacteria)</option>
-                    </select>
-                    <p id="model-description" class="helper-text">Detects transfer between closely related species
-                        (e.g., E. coli to Legionella).</p>
-                </div>
-
                 <div class="action-area">
                     <button id="analyze-btn" class="btn-primary">Run Analysis</button>
                 </div>
@@ -80,7 +93,7 @@
 
             <!-- Summary Card -->
             <div class="card summary-card">
-                <h3>Classification Result</h3>
+                <h3>Classification Results</h3>
                 <div class="result-display">
                     <div class="result-item">
                         <span class="label">Total Genes:</span>
@@ -97,27 +110,33 @@
                 </div>
             </div>
 
+            <!-- Candidate List -->
+            <div class="card">
+                <h3>Foreign Gene Candidates</h3>
+                <div id="candidate-list" class="candidate-list">
+                    <p class="helper-text">Genes with P(Foreign) ≥ 0.5 will appear here.</p>
+                </div>
+                <!-- Pagination Controls -->
+                <div id="pagination-controls" class="pagination-controls hidden">
+                    <button id="prev-btn" class="btn-secondary btn-sm">Previous</button>
+                    <span id="page-info">Page 1 of 1</span>
+                    <button id="next-btn" class="btn-secondary btn-sm">Next</button>
+                </div>
+            </div>
+
             <!-- Visualizations Grid -->
             <div class="viz-grid">
                 <!-- PCA Plot -->
                 <div class="card viz-card">
-                    <h3>PCA Scatter Plot (Codon Usage)</h3>
+                    <h3>PCA Scatter Plot (Genomic Features)</h3>
                     <div class="canvas-container">
                         <canvas id="pcaChart"></canvas>
                     </div>
                 </div>
 
-                <!-- Heatmap -->
-                <div class="card viz-card">
-                    <h3>Posterior Probability Heatmap</h3>
-                    <div class="canvas-container">
-                        <canvas id="heatmapChart"></canvas>
-                    </div>
-                </div>
-
                 <!-- Bar Plot -->
                 <div class="card viz-card full-width">
-                    <h3>Gene-level Probabilities</h3>
+                    <h3>Gene-level Foreign Probabilities</h3>
                     <div class="canvas-container">
                         <canvas id="barChart"></canvas>
                     </div>
@@ -129,11 +148,11 @@
 
     <footer class="main-footer">
         <div class="container">
-            <p>&copy; 2025 HGT-Detector Project. BMI Group 4.</p>
+            <p>&copy; 2025 XenoScope Project | Foreign Gene Detection with HMM | BMI Group 4</p>
         </div>
     </footer>
 
-    <script src="{{ url_for('static', filename='js/app.js') }}?v=3"></script>
+    <script src="{{ url_for('static', filename='js/app.js') }}?v=4"></script>
 </body>
 
 </html>

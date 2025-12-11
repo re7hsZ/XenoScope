@@ -1,0 +1,8 @@
+              precision    recall  f1-score   support
+
+        Host       0.83      0.07      0.13        71
+     Foreign       0.71      0.99      0.83       165
+
+    accuracy                           0.72       236
+   macro avg       0.77      0.53      0.48       236
+weighted avg       0.75      0.72      0.62       236

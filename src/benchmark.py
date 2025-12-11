@@ -1,23 +1,19 @@
 #!/usr/bin/env python
 # -*- coding: utf-8 -*-
 """
-benchmark.py  -  Evaluation and visualization for the HGT HMM project.
+benchmark.py - Evaluation and visualization for HGT detection.
 
-Example (as in README):
+Generates:
+1. Confusion matrix (2-class: Host vs Foreign)
+2. ROC curve with AUC
+3. Posterior probability heatmap
+4. Top foreign candidates bar plot
 
-    python src/benchmark.py \
-        --predictions results/predictions.tsv \
-        --output results/benchmark \
-        --fasta data/genome.fasta
-
-功能：
-    1. 读入预测结果 TSV（GeneID, State, Prob_Host, Prob_Ameliorated, Prob_Foreign）
-    2. （如果有真值）计算三分类混淆矩阵 + Host vs Non-Host ROC / AUC
-    3. 画出：
-        - confusion_matrix.png
-        - roc_curve.png
-        - heatmap.png（后验概率热图）
-        - barplot.png（Top 外源候选基因）
+Usage:
+    python src/benchmark.py \\
+        --predictions results/predictions.tsv \\
+        --truth data/Legionella/processed/distant/hgt_truth.tsv \\
+        --output results/benchmark
 """
 
 import argparse
@@ -28,118 +24,107 @@ import numpy as np
 import pandas as pd
 import matplotlib.pyplot as plt
 
-# sklearn 用于混淆矩阵 & ROC，如果没有安装，会自动跳过对应图
 try:
     from sklearn.metrics import confusion_matrix, classification_report, roc_curve, auc
     SKLEARN_AVAILABLE = True
-except ImportError:  # pragma: no cover
+except ImportError:
     SKLEARN_AVAILABLE = False
 
-# Biopython 用于按 FASTA 顺序排列基因，缺了也没关系
 try:
     from Bio import SeqIO
     BIOPYTHON_AVAILABLE = True
-except ImportError:  # pragma: no cover
+except ImportError:
     BIOPYTHON_AVAILABLE = False
 
 
-STATE_ORDER = [0, 1, 2]
-STATE_LABELS = {0: "Host", 1: "Ameliorated", 2: "Foreign"}
+# State definitions for 2-state model
+STATE_ORDER = [0, 1]
+STATE_LABELS = {0: "Host", 1: "Foreign"}
 
-
-# ---------- 小工具函数 ----------
 
 def ensure_dir(path: str) -> None:
-    """创建输出目录（若不存在）。"""
+    """Create output directory if needed."""
     os.makedirs(path, exist_ok=True)
 
 
 def load_predictions(path: str) -> pd.DataFrame:
-    """读取预测文件，并检查必须字段是否存在。"""
+    """Load and validate predictions file."""
     df = pd.read_csv(path, sep="\t")
-
-    required = ["GeneID", "State", "Prob_Host", "Prob_Ameliorated", "Prob_Foreign"]
+    
+    # Handle both 2-state and legacy 3-state formats
+    required = ["GeneID", "State"]
     missing = [c for c in required if c not in df.columns]
     if missing:
-        raise ValueError(
-            f"Predictions file '{path}' is missing required columns: {missing}"
-        )
-
-    # 确保状态是整数
-    try:
-        df["State"] = df["State"].astype(int)
-    except Exception:
-        # 如果不是数字，可以在这里加映射（例如 'Host' -> 0），当前假设已经是 0/1/2
-        pass
-
+        raise ValueError(f"Predictions file missing columns: {missing}")
+    
+    # Normalize column names
+    if "Prob_Foreign" not in df.columns and "Prob_Ameliorated" in df.columns:
+        # Legacy 3-state format: combine Ameliorated + Foreign
+        df["Prob_Foreign"] = df["Prob_Ameliorated"] + df.get("Prob_Foreign", 0)
+    
+    if "Prob_Host" not in df.columns:
+        raise ValueError("Predictions must have Prob_Host column")
+    
+    if "Prob_Foreign" not in df.columns:
+        # Calculate from Prob_Host
+        df["Prob_Foreign"] = 1 - df["Prob_Host"]
+    
+    # Convert state to binary (0=Host, 1=Foreign)
+    # If legacy 3-state: map 1,2 -> 1 (foreign)
+    # Determine state (Host/Foreign)
+    if "ForeignFlag" in df.columns:
+        # Use explicit flag from prediction (respects user threshold)
+        df["State"] = df["ForeignFlag"]
+    else:
+        # Fallback for legacy files: map non-zero states to 1
+        df["State"] = df["State"].apply(lambda x: 0 if x == 0 else 1)
+    
     return df
 
 
 def attach_truth(df: pd.DataFrame, truth_path: Optional[str] = None) -> pd.DataFrame:
-    """
-    将真实标签附着到 df 上，统一叫 'TrueState'。
-
-    优先级：
-      1. 如果提供了 truth_path，就从该文件合并到 df 中；
-      2. 否则在 df 本身找可能的真值列（如 TrueState / state_true / true_label）。
-    """
+    """Attach ground truth labels."""
     df = df.copy()
-
+    
     if truth_path is not None:
         truth = pd.read_csv(truth_path, sep="\t")
         if "GeneID" not in truth.columns:
-            raise ValueError("Truth file must contain a 'GeneID' column.")
-
-        # 尝试找一个合理的真值列名
+            raise ValueError("Truth file must have GeneID column")
+        
+        # Find truth column
         candidates = []
         for col in truth.columns:
             name = col.lower()
-            if name in ("truestate", "true_state", "label", "true_label", "state"):
+            if name in ("truestate", "true_state", "label", "state"):
                 candidates.append(col)
-
+        
         if not candidates:
-            raise ValueError(
-                "Truth file must contain a column with true labels "
-                "(e.g. 'TrueState' or 'state')."
-            )
-
+            raise ValueError("Truth file must have a label column")
+        
         col = candidates[0]
         truth = truth[["GeneID", col]].rename(columns={col: "TrueState"})
-        merged = df.merge(truth, on="GeneID", how="left")
-
-        # 尽量转成整数
-        try:
-            merged["TrueState"] = merged["TrueState"].astype(int)
-        except Exception:
-            pass
-        return merged
-
-    # 没有传 truth_path，就在 df 里找
-    candidates = []
+        
+        # Convert to binary
+        truth["TrueState"] = truth["TrueState"].apply(lambda x: 0 if x == 0 else 1)
+        
+        df = df.merge(truth, on="GeneID", how="left")
+        return df
+    
+    # Check for existing truth column
     for col in df.columns:
-        name = col.lower()
-        if name in ("truestate", "true_state", "state_true", "true_label", "label_true"):
-            candidates.append(col)
-
-    if candidates:
-        df = df.rename(columns={candidates[0]: "TrueState"})
-        try:
-            df["TrueState"] = df["TrueState"].astype(int)
-        except Exception:
-            pass
-
+        if col.lower() in ("truestate", "true_state"):
+            df = df.rename(columns={col: "TrueState"})
+            df["TrueState"] = df["TrueState"].apply(lambda x: 0 if x == 0 else 1)
+            break
+    
     return df
 
 
 def gene_order_from_fasta(fasta_path: str) -> Sequence[str]:
-    """
-    从 FASTA 文件中读取记录顺序（record.id），
-    用于按基因组位置排序基因。
-    """
+    """Get gene order from FASTA file."""
     if not BIOPYTHON_AVAILABLE:
-        print("Biopython not installed; ignoring --fasta for ordering.")
         return []
-
+    
     ids = []
     with open(fasta_path) as handle:
         for record in SeqIO.parse(handle, "fasta"):
@@ -148,111 +133,93 @@ def gene_order_from_fasta(fasta_path: str) -> Sequence[str]:
 
 
 def order_dataframe(df: pd.DataFrame, fasta_path: Optional[str]) -> pd.DataFrame:
-    """
-    若提供 FASTA 文件，则按 FASTA 中记录顺序排序 GeneID；
-    否则保持原有顺序。
-    """
+    """Sort dataframe by FASTA order if provided."""
     df = df.copy()
-
+    
     if fasta_path is None or not os.path.exists(fasta_path):
         return df.reset_index(drop=True)
-
+    
     fasta_ids = gene_order_from_fasta(fasta_path)
     if not fasta_ids:
         return df.reset_index(drop=True)
-
-    # 使用 Categorical 来指定排序顺序，未出现在 FASTA 中的排在最后
+    
     cat = pd.Categorical(df["GeneID"], categories=fasta_ids, ordered=True)
     df["_order"] = cat
     df = df.sort_values("_order").drop(columns=["_order"])
     return df.reset_index(drop=True)
 
 
-# ---------- 画图函数 ----------
-
 def plot_confusion(df: pd.DataFrame, out_path: str) -> None:
-    """画 3×3 混淆矩阵，并顺便输出一个 text 报告。"""
+    """Plot 2x2 confusion matrix."""
     if "TrueState" not in df.columns:
-        print("No 'TrueState' column found; skipping confusion matrix.")
+        print("No TrueState column; skipping confusion matrix.")
         return
     if not SKLEARN_AVAILABLE:
         print("scikit-learn not installed; skipping confusion matrix.")
         return
-
+    
     y_true = df["TrueState"].values
     y_pred = df["State"].values
-
+    
     cm = confusion_matrix(y_true, y_pred, labels=STATE_ORDER)
-
-    fig, ax = plt.subplots(figsize=(4, 4))
-    im = ax.imshow(cm, interpolation="nearest")
-
+    
+    fig, ax = plt.subplots(figsize=(5, 4))
+    im = ax.imshow(cm, interpolation="nearest", cmap="Blues")
+    
     ax.set_xticks(range(len(STATE_ORDER)))
     ax.set_yticks(range(len(STATE_ORDER)))
     ax.set_xticklabels([STATE_LABELS[s] for s in STATE_ORDER])
     ax.set_yticklabels([STATE_LABELS[s] for s in STATE_ORDER])
     ax.set_xlabel("Predicted")
     ax.set_ylabel("True")
-    ax.set_title("Confusion matrix")
-
-    # 在格子里标数
+    ax.set_title("Confusion Matrix (Host vs Foreign)")
+    
     for i in range(cm.shape[0]):
         for j in range(cm.shape[1]):
-            ax.text(
-                j,
-                i,
-                str(cm[i, j]),
-                ha="center",
-                va="center",
-                fontsize=9,
-            )
-
+            ax.text(j, i, str(cm[i, j]), ha="center", va="center", 
+                    fontsize=12, color="white" if cm[i, j] > cm.max()/2 else "black")
+    
     fig.colorbar(im, ax=ax, fraction=0.046, pad=0.04)
     fig.tight_layout()
     fig.savefig(out_path, dpi=300)
     plt.close(fig)
-
-    # 文本报告（precision/recall/F1）
-    report = classification_report(
-        y_true,
-        y_pred,
-        labels=STATE_ORDER,
-        target_names=[STATE_LABELS[s] for s in STATE_ORDER],
-    )
+    
+    # Save classification report
+    report = classification_report(y_true, y_pred, labels=STATE_ORDER,
+                                    target_names=[STATE_LABELS[s] for s in STATE_ORDER])
     report_path = os.path.splitext(out_path)[0] + "_report.txt"
     with open(report_path, "w") as f:
         f.write(report)
+    
     print(f"Saved confusion matrix to {out_path}")
     print(f"Saved classification report to {report_path}")
 
 
-def plot_roc_host_vs_nonhost(df: pd.DataFrame, out_path: str) -> None:
-    """
-    Host vs Non-Host (Ameliorated + Foreign) 的 ROC 曲线。
-    使用 Prob_Host 作为打分。
-    """
+def plot_roc(df: pd.DataFrame, out_path: str) -> None:
+    """Plot ROC curve for foreign detection."""
     if "TrueState" not in df.columns:
-        print("No 'TrueState' column found; skipping ROC.")
+        print("No TrueState column; skipping ROC curve.")
         return
     if not SKLEARN_AVAILABLE:
-        print("scikit-learn not installed; skipping ROC.")
+        print("scikit-learn not installed; skipping ROC curve.")
         return
-
-    # Host = 1, Non-Host = 0
-    y_true = (df["TrueState"].values == 0).astype(int)
-    scores = df["Prob_Host"].values
-
+    
+    y_true = df["TrueState"].values
+    scores = df["Prob_Foreign"].values
+    
     fpr, tpr, _ = roc_curve(y_true, scores)
     roc_auc = auc(fpr, tpr)
-
-    fig, ax = plt.subplots(figsize=(4, 4))
-    ax.plot(fpr, tpr, label=f"AUC = {roc_auc:.3f}")
-    ax.plot([0, 1], [0, 1], linestyle="--")  # 随机分类基线
+    
+    fig, ax = plt.subplots(figsize=(5, 5))
+    ax.plot(fpr, tpr, linewidth=2, label=f"AUC = {roc_auc:.3f}")
+    ax.plot([0, 1], [0, 1], linestyle="--", color="gray")
     ax.set_xlabel("False Positive Rate")
     ax.set_ylabel("True Positive Rate")
-    ax.set_title("Host vs Non-Host ROC")
+    ax.set_title("ROC Curve (Foreign Gene Detection)")
     ax.legend(loc="lower right")
-
+    ax.set_xlim([0, 1])
+    ax.set_ylim([0, 1])
+    
     fig.tight_layout()
     fig.savefig(out_path, dpi=300)
     plt.close(fig)
@@ -260,72 +227,61 @@ def plot_roc_host_vs_nonhost(df: pd.DataFrame, out_path: str) -> None:
 
 
 def plot_posterior_heatmap(df: pd.DataFrame, out_path: str) -> None:
-    """
-    画 posterior probability 的热图：
-        y 轴：3 个状态
-        x 轴：基因索引（已经按基因组排序）
-    """
-    probs = df[["Prob_Host", "Prob_Ameliorated", "Prob_Foreign"]].T.values
-
+    """Plot posterior probability along genome."""
+    probs = df["Prob_Foreign"].values
+    
     fig, ax = plt.subplots(figsize=(10, 3))
-    im = ax.imshow(probs, aspect="auto", interpolation="nearest")
-
-    ax.set_yticks([0, 1, 2])
-    ax.set_yticklabels(["Host", "Ameliorated", "Foreign"])
-    ax.set_xlabel("Gene index (along genome)")
-    ax.set_title("Posterior state probabilities")
-
+    
+    # Create heatmap-style plot
+    im = ax.imshow(probs.reshape(1, -1), aspect="auto", cmap="RdYlBu_r",
+                   vmin=0, vmax=1, interpolation="nearest")
+    
+    ax.set_yticks([])
+    ax.set_xlabel("Gene Index")
+    ax.set_title("P(Foreign) Along Genome")
+    
     cbar = fig.colorbar(im, ax=ax, fraction=0.046, pad=0.04)
-    cbar.set_label("Posterior probability")
-
+    cbar.set_label("P(Foreign)")
+    
     fig.tight_layout()
     fig.savefig(out_path, dpi=300)
     plt.close(fig)
-    print(f"Saved posterior heatmap to {out_path}")
+    print(f"Saved heatmap to {out_path}")
 
 
 def plot_top_foreign_barplot(df: pd.DataFrame, out_path: str, top_k: int = 20) -> None:
-    """
-    画 Top-K 外源候选基因柱状图（按 Prob_Foreign 排序）。
-    """
+    """Plot top foreign gene candidates."""
     df_sorted = df.sort_values("Prob_Foreign", ascending=False).head(top_k)
-
+    
     if df_sorted.empty:
-        print("No data to plot barplot (empty predictions).")
+        print("No data for barplot.")
         return
-
-    max_prob = df_sorted["Prob_Foreign"].max()
-    if max_prob <= 0:
-        print("Warning: Prob_Foreign is 0 for all entries; barplot may appear empty.")
-
-    fig_width = max(6, len(df_sorted) * 0.6)
+    
+    fig_width = max(8, len(df_sorted) * 0.5)
     fig, ax = plt.subplots(figsize=(fig_width, 4))
-
-    values = df_sorted["Prob_Foreign"].values
-    values = np.clip(values, 1e-15, None)
-
+    
     x = np.arange(len(df_sorted))
-    ax.bar(x, values, color="#3b82f6")
-
-    def _shorten_gene_id(gid: str) -> str:
+    values = df_sorted["Prob_Foreign"].values
+    
+    # Color by threshold
+    colors = ['#e74c3c' if v >= 0.5 else '#3498db' for v in values]
+    ax.bar(x, values, color=colors)
+    
+    # Format gene IDs
+    def shorten_id(gid):
         gid = str(gid)
-        parts = gid.split("_")
-        if len(parts) >= 2:
-            gid = "_".join(parts[-2:])
-        if "|" in gid:
-            gid = gid.split("|")[-1]
+        if len(gid) > 20:
+            return gid[:17] + "..."
         return gid
-
-    labels = [_shorten_gene_id(g) for g in df_sorted["GeneID"]]
+    
+    labels = [shorten_id(g) for g in df_sorted["GeneID"]]
     ax.set_xticks(x)
     ax.set_xticklabels(labels, rotation=60, ha="right", fontsize=8)
     ax.set_ylabel("P(Foreign)")
-    ax.set_title(f"Top {len(df_sorted)} foreign gene candidates")
-
-    if max_prob < 1e-3:
-        ax.set_yscale("log")
-        ax.set_ylim(1e-15, max(1e-2, max_prob * 10))
-
+    ax.set_title(f"Top {len(df_sorted)} Foreign Gene Candidates")
+    ax.axhline(y=0.5, color='gray', linestyle='--', alpha=0.7, label='Threshold')
+    ax.set_ylim([0, 1])
+    
     fig.subplots_adjust(bottom=0.3)
     fig.tight_layout()
     fig.savefig(out_path, dpi=300)
@@ -333,69 +289,45 @@ def plot_top_foreign_barplot(df: pd.DataFrame, out_path: str, top_k: int = 20) -
     print(f"Saved barplot to {out_path}")
 
 
-# ---------- 主入口 ----------
-
 def main() -> None:
-    parser = argparse.ArgumentParser(
-        description="Evaluation and visualization for HGT HMM predictions."
-    )
-    parser.add_argument(
-        "--predictions",
-        "-p",
-        required=True,
-        help="TSV file with columns: GeneID, State, Prob_Host, Prob_Ameliorated, Prob_Foreign.",
-    )
-    parser.add_argument(
-        "--output",
-        "-o",
-        required=True,
-        help="Output directory for benchmark plots.",
-    )
-    parser.add_argument(
-        "--fasta",
-        "-f",
-        default=None,
-        help="Genome FASTA file (used only to order genes along the genome).",
-    )
-    parser.add_argument(
-        "--truth",
-        "-t",
-        default=None,
-        help=(
-            "Optional TSV file with true labels. "
-            "Must contain 'GeneID' and a label column (e.g. 'TrueState')."
-        ),
-    )
-    parser.add_argument(
-        "--top_k",
-        "-k",
-        type=int,
-        default=20,
-        help="Number of top foreign candidates shown in the barplot (default: 20).",
-    )
-
+    parser = argparse.ArgumentParser(description="Evaluate HGT predictions.")
+    parser.add_argument("--predictions", "-p", required=True,
+                        help="Predictions TSV file")
+    parser.add_argument("--output", "-o", required=True,
+                        help="Output directory for plots")
+    parser.add_argument("--fasta", "-f", default=None,
+                        help="FASTA file for gene ordering")
+    parser.add_argument("--truth", "-t", default=None,
+                        help="Truth labels TSV file")
+    parser.add_argument("--top_k", "-k", type=int, default=20,
+                        help="Number of top candidates in barplot")
+    
     args = parser.parse_args()
-
+    
     ensure_dir(args.output)
-
-    # 1. 读预测结果
+    
+    # Load predictions
     df = load_predictions(args.predictions)
-
-    # 2. 附加真值（如果路径或列存在）
+    
+    # Attach truth labels
     df = attach_truth(df, args.truth)
-
-    # 3. 按基因组顺序排序（如果给了 FASTA）
+    
+    # Sort by genome order
     df = order_dataframe(df, args.fasta)
-
-    # 4. 画各种图
+    
+    # Generate plots
     plot_confusion(df, os.path.join(args.output, "confusion_matrix.png"))
-    plot_roc_host_vs_nonhost(df, os.path.join(args.output, "roc_curve.png"))
+    plot_roc(df, os.path.join(args.output, "roc_curve.png"))
     plot_posterior_heatmap(df, os.path.join(args.output, "heatmap.png"))
-    plot_top_foreign_barplot(
-        df,
-        os.path.join(args.output, "barplot.png"),
-        top_k=args.top_k,
-    )
+    plot_top_foreign_barplot(df, os.path.join(args.output, "barplot.png"), top_k=args.top_k)
+    
+    # Print summary
+    if "TrueState" in df.columns:
+        n_true_foreign = (df["TrueState"] == 1).sum()
+        n_pred_foreign = (df["State"] == 1).sum()
+        print(f"\nSummary:")
+        print(f"  True foreign: {n_true_foreign}")
+        print(f"  Predicted foreign: {n_pred_foreign}")
 
 
 if __name__ == "__main__":

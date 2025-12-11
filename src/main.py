@@ -1,226 +1,351 @@
+"""
+Main pipeline for HGT Detection with Distance-Aware HMM.
+
+This module provides:
+- train-combined: Train unified distance-aware HMM on all species
+- predict: Predict HGT genes with auto distance selection
+
+
+The unified model uses:
+- Shared Host emission parameters across all distances
+- Distance-specific Foreign emission parameters (near/moderate/distant)
+- Auto-selection of best-matching distance during prediction
+"""
+
 import argparse
+import os
 import numpy as np
 import pickle
 from Bio import SeqIO
-from sklearn.preprocessing import StandardScaler
 
-from features import extract_features
-from hmm import HMM
-from simulator import PHYLO_SCENARIOS
+from features import FeaturePipeline, DISTANCE_LABELS, SPECIES_LABELS
+from hmm import DistanceAwareHMM
 
 
 def load_sequences(fasta_file):
+    """Load sequences from FASTA file."""
     sequences = []
     for record in SeqIO.parse(fasta_file, "fasta"):
         sequences.append((record.description, str(record.seq)))
     return sequences
 
 
-def _assert_not_hgt_training(headers, source_name):
-    if any(("hgt" in (h or "").lower()) for h in headers):
-        raise ValueError(f"Training input {source_name} seems to include HGT-tagged sequences. Use original genome CDS for training.")
+def load_mobile_element_ids(mobile_file):
+    """Load mobile element gene IDs to filter from host training data."""
+    mobile_ids = set()
+    if os.path.exists(mobile_file):
+        with open(mobile_file, 'r') as f:
+            for line in f:
+                if line.startswith('CDS_ID'):
+                    continue
+                parts = line.strip().split('\t')
+                if parts:
+                    mobile_ids.add(parts[0])
+    return mobile_ids
 
 
-def _set_priors_and_transitions(hmm, host_count, foreign_count, foreign_prior_floor=0.6):
-    total = max(1, host_count + foreign_count)
-    host_ratio = host_count / total
-    foreign_ratio = foreign_count / total
-    amel_ratio = max(0.2, min(0.35, foreign_ratio * 0.8))
-
-    priors = np.array([
-        max(0.5, host_ratio),
-        amel_ratio,
-        max(foreign_prior_floor, foreign_ratio)
-    ])
-    priors = np.clip(priors, 0.01, None)
-    priors = priors / priors.sum()
-    hmm.pi = priors
-
-    # Adjusted transition matrix: reduce Host-state bias for foreign-heavy datasets
-    hmm.A = np.array([
-        [0.60, 0.20, 0.20],  # Host: allow more transitions to Foreign
-        [0.20, 0.50, 0.30],  # Ameliorated: balanced
-        [0.15, 0.15, 0.70],  # Foreign: allow more exit
-    ])
-
-
-def train_model(host_file, foreign_file, output_model, bw_iters=15, context_weight=2.0, foreign_prior_floor=0.6, temperature=1.5, cov_scale=1.2):
-    print(f"Loading host sequences from {host_file}...")
-    host_data = load_sequences(host_file)
-    print(f"Loading foreign sequences from {foreign_file}...")
-    foreign_data = load_sequences(foreign_file)
-
-    # Enforce training on original genomes (no HGT-tagged records)
-    _assert_not_hgt_training([h for h, _ in host_data], "host_file")
-    _assert_not_hgt_training([h for h, _ in foreign_data], "foreign_file")
-
-    host_seqs = [s for _, s in host_data]
-    host_gcs = [(s.count('G') + s.count('C'))/len(s) for s in host_seqs]
-    genomic_gc = sum(host_gcs) / len(host_gcs)
-    print(f"Estimated Genomic GC: {genomic_gc:.4f}")
-
-    print("Extracting features...")
-    host_feats = [extract_features(s, h, genomic_gc) for h, s in host_data]
-    foreign_feats = [extract_features(s, h, genomic_gc) for h, s in foreign_data]
-    host_comp = np.array([f[0] for f in host_feats]); host_context = np.array([f[1] for f in host_feats])
-    foreign_comp = np.array([f[0] for f in foreign_feats]); foreign_context = np.array([f[1] for f in foreign_feats])
-
-    print("Scaling composition features...")
-    scaler = StandardScaler()
-    all_comp = np.vstack([host_comp, foreign_comp])
-    scaler.fit(all_comp)
-    host_comp_scaled = scaler.transform(host_comp)
-    foreign_comp_scaled = scaler.transform(foreign_comp)
-
-    print("Initializing HMM (3 States)...")
-    hmm = HMM(n_states=3, temperature=temperature, cov_scale=cov_scale)
+def train_combined_model(output_model, n_pca=10, context_weight=1.0, 
+                         foreign_prior_floor=0.3, temperature=1.0, cov_scale=1.0):
+    """
+    Train a unified distance-aware HMM using data from all species.
+    
+    The model has:
+    - Shared Host emission parameters
+    - Distance-specific Foreign emission parameters
+    
+    Args:
+        output_model: Path to save trained model
+        n_pca: Number of PCA components (default: 10)
+        context_weight: Weight for context features (default: 1.0)
+        foreign_prior_floor: Minimum prior for foreign state (default: 0.3)
+        temperature: Temperature for posterior calibration (default: 1.0)
+        cov_scale: Covariance inflation factor (default: 1.0)
+    """
+    project_root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    
+    # Species configurations
+    SPECIES_CONFIG = {
+        "Legionella": {
+            "host_file": os.path.join(project_root, "data/Legionella/processed/host/host_core_train.fasta"),
+            "mobile_file": os.path.join(project_root, "data/Legionella/processed/host/mobile_element_sites.txt"),
+            "foreign_dir": os.path.join(project_root, "data/Legionella/processed"),
+        },
+        "E.coli": {
+            "host_file": os.path.join(project_root, "data/E.coli/processed/host/host_core_train.fasta"),
+            "mobile_file": os.path.join(project_root, "data/E.coli/processed/host/mobile_element_sites.txt"),
+            "foreign_dir": os.path.join(project_root, "data/E.coli/processed"),
+        },
+        "Galdieria": {
+            "host_file": os.path.join(project_root, "data/Galdieria sulphuraria/processed/host/host_core_train.fasta"),
+            "mobile_file": os.path.join(project_root, "data/Galdieria sulphuraria/processed/host/mobile_element_sites.txt"),
+            "foreign_dir": os.path.join(project_root, "data/Galdieria sulphuraria/processed"),
+        },
+    }
+    
+    print("=" * 60)
+    print("Training Distance-Aware HMM")
+    print(f"Species: {', '.join(SPECIES_LABELS)}")
+    print(f"Distances: {', '.join(DISTANCE_LABELS)}")
+    print(f"PCA components: {n_pca}")
+    print("=" * 60)
+    
+    # Collect all sequences for PCA fitting
+    all_host_seqs = []
+    all_host_headers = []
+    # Foreign data organized by distance
+    foreign_seqs_by_dist = {d: [] for d in DISTANCE_LABELS}
+    foreign_headers_by_dist = {d: [] for d in DISTANCE_LABELS}
+    species_genomic_gcs = {}
+    
+    for species in SPECIES_LABELS:
+        config = SPECIES_CONFIG.get(species)
+        if not config:
+            print(f"\nWarning: No config for species '{species}', skipping")
+            continue
+        
+        host_file = config["host_file"]
+        mobile_file = config["mobile_file"]
+        
+        if not os.path.exists(host_file):
+            print(f"\nWarning: Host file not found for {species}: {host_file}")
+            continue
+        
+        print(f"\n{'='*40}")
+        print(f"Processing species: {species}")
+        print(f"{'='*40}")
+        
+        # Load mobile element IDs
+        mobile_ids = load_mobile_element_ids(mobile_file)
+        print(f"  Loaded {len(mobile_ids)} mobile element IDs")
+        
+        # Load and filter host data
+        print(f"  Loading host sequences...")
+        host_data_raw = load_sequences(host_file)
+        host_data = [(h, s) for h, s in host_data_raw if h.split()[0] not in mobile_ids]
+        print(f"  Retained {len(host_data)} pure host sequences")
+        
+        # Calculate species-specific genomic GC
+        host_seqs = [s for _, s in host_data]
+        if host_seqs:
+            host_gcs = [(s.count('G') + s.count('C'))/len(s) for s in host_seqs]
+            genomic_gc = sum(host_gcs) / len(host_gcs)
+        else:
+            genomic_gc = 0.5
+        species_genomic_gcs[species] = genomic_gc
+        print(f"  Genomic GC: {genomic_gc:.4f}")
+        
+        # Add host sequences
+        for header, seq in host_data:
+            all_host_seqs.append(seq)
+            all_host_headers.append(header)
+        
+        # Load foreign data for each distance
+        for distance in DISTANCE_LABELS:
+            foreign_file = os.path.join(config["foreign_dir"], distance, "donor", "foreign_train.fasta")
+            if not os.path.exists(foreign_file):
+                print(f"  Warning: {distance} donor not found")
+                continue
+            foreign_data = load_sequences(foreign_file)
+            for header, seq in foreign_data:
+                foreign_seqs_by_dist[distance].append(seq)
+                foreign_headers_by_dist[distance].append(header)
+            print(f"  Loaded {len(foreign_data)} {distance} foreign sequences")
+    
+    # Check data
+    total_foreign = sum(len(v) for v in foreign_seqs_by_dist.values())
+    if not all_host_seqs or total_foreign == 0:
+        raise ValueError("No training data found. Run data processing scripts first.")
+    
+    print(f"\n{'='*60}")
+    print(f"Total training data:")
+    print(f"  Host samples: {len(all_host_seqs)}")
+    for dist in DISTANCE_LABELS:
+        print(f"  {dist} foreign: {len(foreign_seqs_by_dist[dist])}")
+    print(f"{'='*60}")
+    
+    # Fit PCA on all sequences
+    print("\nFitting PCA on all sequences...")
+    all_seqs = all_host_seqs.copy()
+    all_headers = all_host_headers.copy()
+    for dist in DISTANCE_LABELS:
+        all_seqs.extend(foreign_seqs_by_dist[dist])
+        all_headers.extend(foreign_headers_by_dist[dist])
+    
+    pipeline = FeaturePipeline(n_pca_components=n_pca)
+    pipeline.fit(all_seqs, all_headers)
+    
+    # Transform host features
+    print("Transforming host features...")
+    host_pca, host_ctx = pipeline.transform(all_host_seqs, all_host_headers)
+    
+    # Transform foreign features by distance
+    print("Transforming foreign features by distance...")
+    foreign_pca_by_dist = {}
+    foreign_ctx_by_dist = {}
+    for dist in DISTANCE_LABELS:
+        if foreign_seqs_by_dist[dist]:
+            pca, ctx = pipeline.transform(
+                foreign_seqs_by_dist[dist], 
+                foreign_headers_by_dist[dist]
+            )
+            foreign_pca_by_dist[dist] = pca
+            foreign_ctx_by_dist[dist] = ctx
+            print(f"  {dist}: {pca.shape[0]} samples")
+    
+    print(f"\nFeature dimensions:")
+    print(f"  Host PCA: {host_pca.shape}")
+    
+    # Initialize and train distance-aware HMM
+    print("\nInitializing Distance-Aware HMM...")
+    hmm = DistanceAwareHMM(n_states=2, temperature=temperature, cov_scale=cov_scale)
     hmm.context_weight = context_weight
-    hmm.train_supervised(host_comp_scaled, host_context, foreign_comp_scaled, foreign_context)
-    print(f"[Calibration] temperature={temperature}, cov_scale={cov_scale}")
-
-    _set_priors_and_transitions(hmm, len(host_comp_scaled), len(foreign_comp_scaled), foreign_prior_floor=foreign_prior_floor)
-
-    # Diagnostic: check if host/foreign distributions are separable
-    mean_diff = np.linalg.norm(hmm.means[0] - hmm.means[2])
-    print(f"[Diagnostic] Host mean (first 5):    {hmm.means[0][:5]}")
-    print(f"[Diagnostic] Foreign mean (first 5): {hmm.means[2][:5]}")
-    print(f"[Diagnostic] Mean L2 distance: {mean_diff:.4f}")
-    if mean_diff < 1.0:
-        print("[Warning] Host and Foreign distributions are very close - model may not discriminate well!")
-
-    # NOTE: Baum-Welch on labeled pooled data erases supervised signal.
-    # Keeping this code but disabled by default (set bw_iters=0).
-    # If you want unsupervised refinement, run BW on unlabeled test data instead.
-    if bw_iters and bw_iters > 0:
-        print(f"[Warning] Running Baum-Welch on labeled data may reduce discriminative power.")
-        print(f"Running Baum-Welch refinement for {bw_iters} iterations on pooled observations...")
-        observations = [(host_comp_scaled[i], host_context[i]) for i in range(len(host_comp_scaled))]
-        observations += [(foreign_comp_scaled[i], foreign_context[i]) for i in range(len(foreign_comp_scaled))]
-        hmm.baum_welch_train(observations, max_iters=bw_iters, tol=1e-3, verbose=False)
-
-    print(f"Saving model to {output_model}...")
+    hmm.train_supervised(
+        host_pca, host_ctx,
+        foreign_pca_by_dist, foreign_ctx_by_dist
+    )
+    hmm.set_priors(len(host_pca), total_foreign, foreign_prior_floor=foreign_prior_floor)
+    
+    # Ensure output directory exists
+    os.makedirs(os.path.dirname(output_model), exist_ok=True)
+    
+    # Save model
+    print(f"\nSaving model to {output_model}...")
+    avg_genomic_gc = sum(species_genomic_gcs.values()) / len(species_genomic_gcs)
+    
     with open(output_model, 'wb') as f:
         pickle.dump({
-            'model': hmm, 
-            'scaler': scaler, 
-            'genomic_gc': genomic_gc,
+            'model': hmm,
+            'pipeline': pipeline,
+            'genomic_gc': avg_genomic_gc,
+            'species_genomic_gcs': species_genomic_gcs,
+            'n_pca': n_pca,
             'temperature': temperature,
-            'cov_scale': cov_scale
+            'cov_scale': cov_scale,
+            'n_states': 2,
+            'distance_aware': True,
         }, f)
-    print("Done.")
+    
+    print("Done!")
+    print("=" * 60)
 
 
-def simulate_genome(host_fasta, foreign_fasta, output_fasta, num_islands=5, phylo_scenario="mid"):
-    """Testing-time synthetic genome with foreign inserts; training should use original genome files."""
-    from simulator import create_genome_from_fasta
-    from Bio.SeqRecord import SeqRecord
-    from Bio.Seq import Seq
-
-    print(f"Simulating genome using host={host_fasta} and foreign={foreign_fasta} (scenario={phylo_scenario})...")
-    genome = create_genome_from_fasta(host_fasta, foreign_fasta, num_islands=num_islands, phylo_scenario=phylo_scenario)
-
-    records = []
-    for gene_id, seq, label, context in genome:
-        prefix = "host" if label == 0 else ("ameliorated" if label == 1 else "foreign")
-        new_id = f"{prefix}_{gene_id}"
-        desc_parts = []
-        if context[1] == 1.0:
-            desc_parts.append("transposase")
-        if context[2] == 1.0:
-            desc_parts.append("ankyrin")
-        description = " ".join(desc_parts)
-        records.append(SeqRecord(Seq(seq), id=new_id, description=description))
-
-    print(f"Saving simulated genome to {output_fasta}...")
-    SeqIO.write(records, output_fasta, "fasta")
-    print("Done.")
-
-
-def predict(input_file, model_file, output_file, foreign_threshold=0.05, foreign_bias=0.5, foreign_log_boost=0.5):
+def predict(input_file, model_file, output_file, foreign_threshold=0.5):
+    """
+    Predict HGT genes using trained distance-aware model.
+    
+    The model automatically selects the best-matching distance for each gene.
+    
+    Args:
+        input_file: Path to input FASTA file
+        model_file: Path to trained model
+        output_file: Path to save predictions
+        foreign_threshold: Threshold for foreign classification (default: 0.5)
+    """
     print(f"Loading model from {model_file}...")
     with open(model_file, 'rb') as f:
         saved_data = pickle.load(f)
         hmm = saved_data['model']
-        scaler = saved_data['scaler']
+        pipeline = saved_data['pipeline']
         genomic_gc = saved_data.get('genomic_gc', 0.5)
-
+        is_distance_aware = saved_data.get('distance_aware', False)
+    
     print(f"Loading input sequences from {input_file}...")
     records = list(SeqIO.parse(input_file, "fasta"))
-    data = [(r.description, str(r.seq)) for r in records]
+    seqs = [str(r.seq) for r in records]
+    headers = [r.description for r in records]
     ids = [r.id for r in records]
-
-    print("Extracting features...")
-    features = [extract_features(s, h, genomic_gc) for h, s in data]
-    comp_features = np.array([f[0] for f in features])
-    context_features = np.array([f[1] for f in features])
-
-    print("Scaling composition features...")
-    comp_scaled = scaler.transform(comp_features)
-
-    observations = [(comp_scaled[i], context_features[i]) for i in range(len(comp_scaled))]
-
+    
+    print(f"Loaded {len(records)} sequences")
+    print(f"Distance-aware model: {is_distance_aware}")
+    
+    # Transform features
+    print("Extracting and transforming features...")
+    pca_feats, ctx_feats = pipeline.transform(seqs, headers)
+    
+    # Create observations
+    observations = [(pca_feats[i], ctx_feats[i]) for i in range(len(pca_feats))]
+    
+    # Get predictions with auto distance selection
+    print("Computing posterior probabilities (auto distance selection)...")
+    posteriors, best_distances = hmm.posterior(observations, distance='auto')
+    
     print("Running Viterbi decoding...")
-    path = hmm.viterbi(observations)
-
-    print("Calculating posterior probabilities...")
-    posteriors = hmm.posterior(observations)
-
+    path = hmm.viterbi(observations, distance='moderate')
+    
+    # Save results
     print(f"Saving results to {output_file}...")
+    os.makedirs(os.path.dirname(output_file), exist_ok=True)
+    
     with open(output_file, 'w') as f:
-        f.write("GeneID\tState\tProb_Host\tProb_Ameliorated\tProb_Foreign\tForeignFlag\n")
+        f.write("GeneID\tState\tProb_Host\tProb_Foreign\tForeignFlag\tBestDistance\n")
         for i, gene_id in enumerate(ids):
             state = path[i]
-            probs = posteriors[i]
-            if foreign_log_boost and foreign_log_boost > 0:
-                # boost foreign log-prob, renormalize
-                probs = np.exp(np.log(probs + 1e-12) + np.array([0.0, 0.0, foreign_log_boost]))
-                probs = probs / probs.sum()
-            if foreign_bias and foreign_bias > 0:
-                probs = probs + np.array([0.0, 0.0, foreign_bias])
-                probs = probs / probs.sum()
-            foreign_flag = 1 if probs[2] >= foreign_threshold else 0
-            # Keep scientific notation to avoid rounding tiny probabilities to 0.0 in downstream plots
-            f.write(f"{gene_id}\t{state}\t{probs[0]:.6g}\t{probs[1]:.6g}\t{probs[2]:.6g}\t{foreign_flag}\n")
-    print("Done.")
+            prob_host = posteriors[i, 0]
+            prob_foreign = posteriors[i, 1]
+            foreign_flag = 1 if prob_foreign >= foreign_threshold else 0
+            best_dist = best_distances[i] if isinstance(best_distances, list) else best_distances
+            f.write(f"{gene_id}\t{state}\t{prob_host:.6g}\t{prob_foreign:.6g}\t{foreign_flag}\t{best_dist}\n")
+    
+    # Summary
+    n_foreign = sum(1 for p in posteriors[:, 1] if p >= foreign_threshold)
+    
+    # Count by best distance
+    dist_counts = {}
+    for i, d in enumerate(best_distances):
+        if posteriors[i, 1] >= foreign_threshold:
+            dist_counts[d] = dist_counts.get(d, 0) + 1
+    
+    print(f"\nPrediction summary:")
+    print(f"  Total genes: {len(records)}")
+    print(f"  Predicted foreign: {n_foreign} ({100*n_foreign/len(records):.1f}%)")
+    print(f"  Predicted host: {len(records) - n_foreign} ({100*(len(records)-n_foreign)/len(records):.1f}%)")
+    if dist_counts:
+        print(f"  Foreign by distance:")
+        for d, c in sorted(dist_counts.items()):
+            print(f"    {d}: {c}")
+    print("Done!")
+
+
 
 
 def main():
-    parser = argparse.ArgumentParser(description="HGT Detection with HMM")
+    parser = argparse.ArgumentParser(description="HGT Detection with Distance-Aware HMM")
     subparsers = parser.add_subparsers(dest='command', help='Command to run')
 
-    train_parser = subparsers.add_parser('train', help='Train the HMM model')
-    train_parser.add_argument('--host', required=True, help='FASTA file of host genes (original genome, no HGT tags)')
-    train_parser.add_argument('--foreign', required=True, help='FASTA file of foreign genes (original donor, no HGT tags)')
+    # Train combined model
+    train_parser = subparsers.add_parser('train-combined', 
+                                          help='Train unified distance-aware HMM')
     train_parser.add_argument('--output', required=True, help='Output model file (pickle)')
-    train_parser.add_argument('--bw_iters', type=int, default=0, help='Baum-Welch refinement iterations (default: 0 = disabled, prevents erasing supervised signal)')
-    train_parser.add_argument('--context_weight', type=float, default=1.2, help='Weight for context Bernoulli features in emissions (default: 1.2)')
-    train_parser.add_argument('--foreign_prior_floor', type=float, default=0.4, help='Minimum prior mass for foreign state (default: 0.4)')
-    train_parser.add_argument('--temperature', type=float, default=1.5, help='Temperature for probability calibration (default: 1.5, higher = less confident)')
-    train_parser.add_argument('--cov_scale', type=float, default=1.2, help='Covariance inflation factor (default: 1.2, higher = wider distributions)')
+    train_parser.add_argument('--n_pca', type=int, default=10, 
+                              help='Number of PCA components (default: 10)')
+    train_parser.add_argument('--context_weight', type=float, default=1.0, 
+                              help='Weight for context features (default: 1.0)')
+    train_parser.add_argument('--foreign_prior_floor', type=float, default=0.3, 
+                              help='Minimum prior for foreign state (default: 0.3)')
+    train_parser.add_argument('--temperature', type=float, default=1.0, 
+                              help='Temperature for calibration (default: 1.0)')
+    train_parser.add_argument('--cov_scale', type=float, default=1.0, 
+                              help='Covariance scale (default: 1.0)')
 
+    # Predict
     predict_parser = subparsers.add_parser('predict', help='Predict HGT genes')
-    predict_parser.add_argument('--input', required=True, help='Input FASTA file to analyze')
-    predict_parser.add_argument('--model', required=True, help='Trained model file (pickle)')
-    predict_parser.add_argument('--output', required=True, help='Output results file (TSV)')
-    predict_parser.add_argument('--foreign_threshold', type=float, default=0.05, help='Threshold on Prob_Foreign to flag segments (default: 0.05)')
-    predict_parser.add_argument('--foreign_bias', type=float, default=0.0, help='Additive bias to Prob_Foreign before renormalization (default: 0.0, disabled)')
-    predict_parser.add_argument('--foreign_log_boost', type=float, default=0.0, help='Log-space boost to foreign posterior before renormalization (default: 0.0, disabled)')
+    predict_parser.add_argument('--input', required=True, help='Input FASTA file')
+    predict_parser.add_argument('--model', required=True, help='Trained model file')
+    predict_parser.add_argument('--output', required=True, help='Output TSV file')
+    predict_parser.add_argument('--foreign_threshold', type=float, default=0.5, 
+                                help='Threshold for foreign classification (default: 0.5)')
 
-    sim_parser = subparsers.add_parser('simulate', help='Simulate genome from FASTA files')
-    sim_parser.add_argument('--host', required=True, help='Host FASTA file')
-    sim_parser.add_argument('--foreign', required=True, help='Foreign FASTA file')
-    sim_parser.add_argument('--output', required=True, help='Output FASTA file')
-    sim_parser.add_argument('--islands', type=int, default=5, help='Number of islands')
-    sim_parser.add_argument('--phylo_scenario', choices=list(PHYLO_SCENARIOS.keys()), default='mid', help='Phylogenetic distance scenario for foreign GC target')
 
     args = parser.parse_args()
 
-    if args.command == 'train':
-        train_model(args.host, args.foreign, args.output, bw_iters=args.bw_iters, context_weight=args.context_weight, foreign_prior_floor=args.foreign_prior_floor, temperature=args.temperature, cov_scale=args.cov_scale)
+    if args.command == 'train-combined':
+        train_combined_model(args.output, n_pca=args.n_pca, 
+                            context_weight=args.context_weight,
+                            foreign_prior_floor=args.foreign_prior_floor,
+                            temperature=args.temperature, cov_scale=args.cov_scale)
     elif args.command == 'predict':
-        predict(args.input, args.model, args.output, foreign_threshold=args.foreign_threshold, foreign_bias=args.foreign_bias, foreign_log_boost=args.foreign_log_boost)
-    elif args.command == 'simulate':
-        simulate_genome(args.host, args.foreign, args.output, args.islands, phylo_scenario=args.phylo_scenario)
+        predict(args.input, args.model, args.output, 
+                foreign_threshold=args.foreign_threshold)
     else:
         parser.print_help()
 

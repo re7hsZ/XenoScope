@@ -1,138 +1,180 @@
-# HGT Detection with Hidden Markov Models
+# XenoScope
 
-Three-state HMM pipeline for detecting horizontally transferred genes in bacterial genomes, using composition and context features on real datasets (near / moderate / distant donors).
+**XenoScope** (Greek for "observing the foreign") is a precision Distance-Aware Hidden Markov Model (HMM) pipeline designed to "scan" genomes and detect horizontally transferred (foreign) genes. 
 
-## Overview
-- **States:** Host, Ameliorated, Foreign
-- **Emissions:** Gaussian (GC/GC3, RSCU, AA composition) + Bernoulli (GC-shift flag, mobility/effector keywords)
-- **Training:** Supervised initialization with optional Baum-Welch refinement
-- **Outputs:** Per-gene probabilities, foreign flag, and benchmark plots (confusion matrix, ROC, heatmap, barplot)
+It leverages **codon usage bias**, **GC content**, and **amino acid composition** to identify genomic islands that deviate from the host's signature, even when the donor species is evolutionarily distant.
+
+## Project Overview
+
+**Horizontal Gene Transfer (HGT)** is a major evolutionary force in microbial and algal genomes. Foreign genes often have different codon usage patterns compared to native host genes due to differences in the donor organism's genetic composition.
+
+This project implements a **Unified, Distance-Aware HMM** to identify potential foreign genes across diverse species and evolutionary distances without manual model selection.
+
+
+1. **Feature Extraction**: GC content, GC3, RSCU (Relative Synonymous Codon Usage), amino acid composition, disorder ratio
+2. **Dimensionality Reduction**: Mandatory PCA to capture main variation in codon usage
+3. **HMM Classification**: 2-state model (Host vs Foreign) with Gaussian emissions
+4. **Validation**: Sensitivity benchmarking on simulated genomes with foreign inserts
+
+## Model Architecture
+
+- **States**: Host (0), Foreign (1)
+- **Emissions**: Gaussian (PCA-transformed features) + Bernoulli (GC-shift, mobility keywords)
+- **Training**: Unified model trained on 3 species groups (Legionella, E.coli, Galdieria) with 3 evolutionary distances each
+- **PCA Components**: 10 (default, configurable)
 
 ## Performance
 
-| Distance | Accuracy | Foreign Recall | Foreign Precision |
-|----------|----------|----------------|-------------------|
-| Near     | 96%      | 95%            | 100%              |
-| Moderate | 87%      | 88%            | 96%               |
-| Distant  | 95%      | 95%            | 100%              |
+The model is trained on a diverse dataset comprising three distinct species (Legionella, E.coli, Galdieria sulphuraria), each paired with donor organisms from three evolutionary distances (Near, Moderate, Distant). This comprehensive training ensures the model learns robust features applicable across various biological contexts.
 
 ## Installation
+
 ```bash
 pip install -r requirements.txt
 ```
 
 ## Project Structure
+
 ```
-miniproject/
-├── src/                         # Core code
-│   ├── features.py              # Feature extraction (GC, RSCU, AA, context)
-│   ├── hmm.py                   # HMM implementation (train, Viterbi, Forward-Backward)
+XenoScope/
+├── src/                         # Core algorithms
+│   ├── features.py              # Feature extraction + PCA pipeline
+│   ├── hmm.py                   # 2-state HMM implementation
+│   ├── main.py                  # CLI: train-combined, predict
 │   ├── simulator.py             # Synthetic genome simulation
-│   ├── benchmark.py             # Evaluation metrics and plots
-│   └── main.py                  # CLI for train/predict/simulate
+│   └── benchmark.py             # Evaluation metrics and plots
 ├── data/
-│   ├── raw/                     # Raw CDS files (near/moderate/distant donors)
-│   ├── processed/               # Cleaned data by distance
-│   │   ├── host/                # Host genome CDS (train/test split)
-│   │   ├── near/donor/          # Near-distance donor CDS
-│   │   ├── moderate/donor/      # Moderate-distance donor CDS
-│   │   └── distant/donor/       # Distant donor CDS
+│   ├── Legionella/              # Legionella data
+│   │   ├── raw/                 # Original CDS files
+│   │   └── processed/           # Filtered data by distance
+│   ├── E.coli/                  # E.coli data
+│   ├── Galdieria sulphuraria/   # Galdieria data
 │   └── scripts/                 # Data preprocessing scripts
-│       ├── host_cds_filtered.py
-│       ├── donor_cds_filtered.py
-│       └── generate_hgt_test.py # Generate test set with complete foreign genes
-├── results/real/                # Model outputs by distance
-│   ├── near/
-│   ├── moderate/
-│   └── distant/
-├── frontend/                    # Flask dashboard (optional)
+│       ├── host_cds_filtered.py     # Filter host CDS
+│       ├── donor_cds_filtered.py    # Filter donor CDS & train/test split
+│       └── generate_hgt_test.py     # Generate final HGT test sets
+├── results/                     # Model and predictions
+│   └── hmm_model.pkl            # Trained unified model
+├── frontend/                    # Flask web interface
 ├── tests/                       # Unit tests
-└── docs/documentation.md        # Technical documentation
+└── docs/                        # Documentation
 ```
 
 ## Usage
 
-### Step 1: Data Preparation (run once)
+### Step 1: Data Preparation
 
 ```bash
-# Filter host CDS
-python data/scripts/host_cds_filtered.py
+# Filter host CDS for each species
+python data/scripts/host_cds_filtered.py --species Legionella
+python data/scripts/host_cds_filtered.py --species E.coli
+python data/scripts/host_cds_filtered.py --species Galdieria
 
-# Filter donor CDS for each distance
-python data/scripts/donor_cds_filtered.py --distance near
-python data/scripts/donor_cds_filtered.py --distance moderate
-python data/scripts/donor_cds_filtered.py --distance distant
+# Filter donor CDS for each species and distance
+python data/scripts/donor_cds_filtered.py --species Legionella --distance near
+python data/scripts/donor_cds_filtered.py --species Legionella --distance moderate
+python data/scripts/donor_cds_filtered.py --species Legionella --distance distant
+python data/scripts/donor_cds_filtered.py --species Legionella --distance distant
 
-# Generate test sets with complete foreign genes
-python data/scripts/generate_hgt_test.py --distance near
-python data/scripts/generate_hgt_test.py --distance moderate
-python data/scripts/generate_hgt_test.py --distance distant
+python data/scripts/donor_cds_filtered.py --species E.coli --distance near
+python data/scripts/donor_cds_filtered.py --species E.coli --distance moderate
+python data/scripts/donor_cds_filtered.py --species E.coli --distance distant
+
+python data/scripts/donor_cds_filtered.py --species Galdieria --distance near
+python data/scripts/donor_cds_filtered.py --species Galdieria --distance moderate
+python data/scripts/donor_cds_filtered.py --species Galdieria --distance distant
+
+# Generate final test sets (Host + Whole Foreign Genes)
+python data/scripts/generate_hgt_test.py --species Legionella --distance all
+python data/scripts/generate_hgt_test.py --species E.coli --distance all
+python data/scripts/generate_hgt_test.py --species Galdieria --distance all
 ```
 
 ### Step 2: Train Model
 
 ```bash
-python src/main.py train \
-    --host data/processed/host/host_core_train.fasta \
-    --foreign data/processed/distant/donor/foreign_train.fasta \
-    --output results/real/distant/hmm_model.pkl
+python src/main.py train-combined --output results/hmm_model.pkl --n_pca 10
 ```
 
 **Training options:**
-- `--bw_iters N` - Baum-Welch iterations (default: 0, disabled to preserve supervised signal)
-- `--context_weight W` - Weight for context features (default: 1.2)
-- `--foreign_prior_floor F` - Minimum prior for foreign state (default: 0.4)
+- `--n_pca N` - Number of PCA components (default: 10)
+- `--context_weight W` - Weight for context features (default: 1.0)
+- `--foreign_prior_floor F` - Minimum prior for foreign state (default: 0.3)
+- `--temperature T` - Temperature for calibration (default: 1.0)
+- `--cov_scale S` - Covariance inflation (default: 1.0)
 
-### Step 3: Predict
+### Step 3: Predict 
 
+**Options:**
+- `--input` - Input FASTA file (host genes to predict)
+- `--model` - Path to trained model specific pickle file
+- `--output` - Output TSV file for predictions
+- `--foreign_threshold` - Probability threshold (0-1) for classifying as Foreign (default: 0.5) 
+
+#### Legionella
 ```bash
-python src/main.py predict \
-    --input data/processed/distant/host_test_with_hgt.fasta \
-    --model results/real/distant/hmm_model.pkl \
-    --output results/real/distant/predictions.tsv
+python src/main.py predict --input "data/Legionella/processed/near/host_test_with_hgt.fasta" --model results/hmm_model.pkl --output "results/near/Legionella/predictions.tsv" --foreign_threshold 0.2
+python src/main.py predict --input "data/Legionella/processed/moderate/host_test_with_hgt.fasta" --model results/hmm_model.pkl --output "results/moderate/Legionella/predictions.tsv" --foreign_threshold 0.2
+python src/main.py predict --input "data/Legionella/processed/distant/host_test_with_hgt.fasta" --model results/hmm_model.pkl --output "results/distant/Legionella/predictions.tsv"
 ```
 
-**Prediction options:**
-- `--foreign_threshold T` - Threshold for ForeignFlag (default: 0.05)
-- `--foreign_bias B` - Additive bias to Prob_Foreign (default: 0.0)
-- `--foreign_log_boost L` - Log-space boost to foreign (default: 0.0)
-
-### Step 4: Benchmark
-
+#### E.coli
 ```bash
-python src/benchmark.py \
-    --predictions results/real/distant/predictions.tsv \
-    --truth data/processed/distant/hgt_truth.tsv \
-    --output results/real/distant
+python src/main.py predict --input "data/E.coli/processed/near/host_test_with_hgt.fasta" --model results/hmm_model.pkl --output "results/near/E.coli/predictions.tsv" --foreign_threshold 0.2
+python src/main.py predict --input "data/E.coli/processed/moderate/host_test_with_hgt.fasta" --model results/hmm_model.pkl --output "results/moderate/E.coli/predictions.tsv" --foreign_threshold 0.2
+python src/main.py predict --input "data/E.coli/processed/distant/host_test_with_hgt.fasta" --model results/hmm_model.pkl --output "results/distant/E.coli/predictions.tsv"
 ```
 
-**Outputs:** `confusion_matrix.png`, `roc_curve.png`, `heatmap.png`, `barplot.png`, `confusion_matrix_report.txt`
-
-## Quick Run (All Distances)
-
+#### Galdieria
 ```bash
-# Near
-python src/main.py train --host data/processed/host/host_core_train.fasta --foreign data/processed/near/donor/foreign_train.fasta --output results/real/near/hmm_model.pkl
-python src/main.py predict --input data/processed/near/host_test_with_hgt.fasta --model results/real/near/hmm_model.pkl --output results/real/near/predictions.tsv
-python src/benchmark.py --predictions results/real/near/predictions.tsv --truth data/processed/near/hgt_truth.tsv --output results/real/near
-
-# Moderate
-python src/main.py train --host data/processed/host/host_core_train.fasta --foreign data/processed/moderate/donor/foreign_train.fasta --output results/real/moderate/hmm_model.pkl
-python src/main.py predict --input data/processed/moderate/host_test_with_hgt.fasta --model results/real/moderate/hmm_model.pkl --output results/real/moderate/predictions.tsv
-python src/benchmark.py --predictions results/real/moderate/predictions.tsv --truth data/processed/moderate/hgt_truth.tsv --output results/real/moderate
-
-# Distant
-python src/main.py train --host data/processed/host/host_core_train.fasta --foreign data/processed/distant/donor/foreign_train.fasta --output results/real/distant/hmm_model.pkl
-python src/main.py predict --input data/processed/distant/host_test_with_hgt.fasta --model results/real/distant/hmm_model.pkl --output results/real/distant/predictions.tsv
-python src/benchmark.py --predictions results/real/distant/predictions.tsv --truth data/processed/distant/hgt_truth.tsv --output results/real/distant
+python src/main.py predict --input "data/Galdieria sulphuraria/processed/near/host_test_with_hgt.fasta" --model results/hmm_model.pkl --output "results/near/Galdieria/predictions.tsv" --foreign_threshold 0.2
+python src/main.py predict --input "data/Galdieria sulphuraria/processed/moderate/host_test_with_hgt.fasta" --model results/hmm_model.pkl --output "results/moderate/Galdieria/predictions.tsv" --foreign_threshold 0.2
+python src/main.py predict --input "data/Galdieria sulphuraria/processed/distant/host_test_with_hgt.fasta" --model results/hmm_model.pkl --output "results/distant/Galdieria/predictions.tsv"
 ```
 
-## Frontend Dashboard (Optional)
+### Step 4: Benchmark 
+
+**Options:**
+- `--predictions` - Predictions TSV file from Step 3
+- `--truth` - Ground truth labels TSV file
+- `--output` - Output directory for plots and reports
+- `--fasta` - (Optional) FASTA file for gene ordering
+- `--top_k` - (Optional) Number of top candidates to plot (default: 20) 
+
+#### Legionella
+```bash
+python src/benchmark.py --predictions "results/near/Legionella/predictions.tsv" --truth "data/Legionella/processed/near/hgt_truth.tsv" --output "results/near/Legionella"
+python src/benchmark.py --predictions "results/moderate/Legionella/predictions.tsv" --truth "data/Legionella/processed/moderate/hgt_truth.tsv" --output "results/moderate/Legionella"
+python src/benchmark.py --predictions "results/distant/Legionella/predictions.tsv" --truth "data/Legionella/processed/distant/hgt_truth.tsv" --output "results/distant/Legionella"
+```
+
+#### E.coli
+```bash
+python src/benchmark.py --predictions "results/near/E.coli/predictions.tsv" --truth "data/E.coli/processed/near/hgt_truth.tsv" --output "results/near/E.coli"
+python src/benchmark.py --predictions "results/moderate/E.coli/predictions.tsv" --truth "data/E.coli/processed/moderate/hgt_truth.tsv" --output "results/moderate/E.coli"
+python src/benchmark.py --predictions "results/distant/E.coli/predictions.tsv" --truth "data/E.coli/processed/distant/hgt_truth.tsv" --output "results/distant/E.coli"
+```
+
+#### Galdieria
+```bash
+python src/benchmark.py --predictions "results/near/Galdieria/predictions.tsv" --truth "data/Galdieria sulphuraria/processed/near/hgt_truth.tsv" --output "results/near/Galdieria"
+python src/benchmark.py --predictions "results/moderate/Galdieria/predictions.tsv" --truth "data/Galdieria sulphuraria/processed/moderate/hgt_truth.tsv" --output "results/moderate/Galdieria"
+python src/benchmark.py --predictions "results/distant/Galdieria/predictions.tsv" --truth "data/Galdieria sulphuraria/processed/distant/hgt_truth.tsv" --output "results/distant/Galdieria"
+```
+
+**Outputs:**
+- `confusion_matrix.png` - 2x2 Host vs Foreign matrix
+- `roc_curve.png` - ROC curve with AUC
+- `heatmap.png` - P(Foreign) along genome
+- `barplot.png` - Top foreign candidates
+
+## Web Interface
 
 ```bash
 cd frontend && python app.py
 ```
-Open `http://127.0.0.1:5000` → Select model → Upload FASTA → Run Analysis
+
+Open http://127.0.0.1:5000 → Upload FASTA → Run Analysis
 
 ## Output Format
 
@@ -140,25 +182,39 @@ Open `http://127.0.0.1:5000` → Select model → Upload FASTA → Run Analysis
 | Column | Description |
 |--------|-------------|
 | GeneID | Gene identifier |
-| State | Predicted state (0=Host, 1=Ameliorated, 2=Foreign) |
-| Prob_Host | Posterior probability of Host state |
-| Prob_Ameliorated | Posterior probability of Ameliorated state |
-| Prob_Foreign | Posterior probability of Foreign state |
-| ForeignFlag | 1 if Prob_Foreign ≥ threshold, else 0 |
+| State | Predicted state (0=Host, 1=Foreign) |
+| Prob_Host | Posterior probability of Host |
+| Prob_Foreign | Posterior probability of Foreign |
+| ForeignFlag | 1 if Prob_Foreign >= threshold |
 
-## Customization
+## Method
 
-- **Transition matrix:** `src/main.py` → `_set_priors_and_transitions()`
-- **Feature weights:** `src/hmm.py` → `context_weight` parameter
-- **Emission distributions:** `src/hmm.py` → `_log_emission_prob()`
-- **Simulation parameters:** `src/simulator.py` → `PHYLO_SCENARIOS`
+### Feature Extraction
+
+1. **GC Content**: Overall G+C ratio, reflects genomic signature
+2. **GC3 Content**: G+C at third codon position, more variable
+3. **RSCU**: Relative Synonymous Codon Usage for 61 codons
+4. **Amino Acid Composition**: Frequency of 20 amino acids
+5. **Disorder Ratio**: Proportion of disorder-promoting AAs (P,E,S,Q,K)
+6. **Dinucleotide Frequencies**: Relative abundance of 16 dinucleotides (e.g., CpG bias)
+
+### PCA Reduction
+
+Features are standardized and projected onto 10 principal components that capture the main axes of codon usage variation.
+
+### HMM Model
+
+- **2 Hidden States**: Host (native genes) and Foreign (HGT genes)
+- **Gaussian Emissions**: Model continuous PCA features
+- **Bernoulli Emissions**: Model binary context features (GC shift, mobility keywords)
+- **Transition Matrix**: Favors staying in same state (genes cluster in islands)
 
 ## Limitations
 
-- Requires labeled host/foreign training sets for supervised initialization
+- Requires labeled training data for supervised initialization
+- Detection difficulty varies with evolutionary distance
+- Near-distance HGT (similar GC) is harder to detect
 - Context features depend on informative FASTA headers
-- Moderate-distance detection is more challenging due to overlapping feature distributions
-- Ameliorated genes (foreign genes that have adapted to host GC) remain difficult to detect
 
 ## Tests
 

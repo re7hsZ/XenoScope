@@ -11,15 +11,38 @@ const tabPanes = document.querySelectorAll('.tab-pane');
 const dropZone = document.getElementById('drop-zone');
 const fileInput = document.getElementById('file-input');
 const fileNameDisplay = document.getElementById('file-name');
-const modelSelect = document.getElementById('model-select');
-const modelDesc = document.getElementById('model-description');
 const analyzeBtn = document.getElementById('analyze-btn');
 const dashboard = document.getElementById('dashboard');
 
+// Pagination Elements
+const prevBtn = document.getElementById('prev-btn');
+const nextBtn = document.getElementById('next-btn');
+const pageInfo = document.getElementById('page-info');
+const paginationControls = document.getElementById('pagination-controls');
+
 // State
 let selectedFile = null;
+let currentCandidates = [];
+let currentPage = 1;
+const ITEMS_PER_PAGE = 20;
 
 // --- Event Listeners ---
+
+// Pagination
+prevBtn.addEventListener('click', () => {
+    if (currentPage > 1) {
+        currentPage--;
+        renderCandidatePage(currentPage);
+    }
+});
+
+nextBtn.addEventListener('click', () => {
+    const maxPage = Math.ceil(currentCandidates.length / ITEMS_PER_PAGE);
+    if (currentPage < maxPage) {
+        currentPage++;
+        renderCandidatePage(currentPage);
+    }
+});
 
 // Tab Switching
 tabs.forEach(tab => {
@@ -65,17 +88,6 @@ function handleFile(file) {
     }
 }
 
-// Model Selection Description Update
-const modelDescriptions = {
-    near: "Detects transfer between closely related species (e.g., E. coli to Legionella).",
-    moderate: "Detects transfer between moderately distant species (e.g., Soil Bacteria to Host).",
-    distant: "Detects transfer between distantly related species (e.g., Eukaryote to Bacteria)."
-};
-
-modelSelect.addEventListener('change', (e) => {
-    modelDesc.textContent = modelDescriptions[e.target.value];
-});
-
 // Analyze Button
 analyzeBtn.addEventListener('click', runAnalysis);
 
@@ -89,8 +101,7 @@ async function runAnalysis() {
 
     try {
         const formData = new FormData();
-        formData.append('distance', modelSelect.value);
-        formData.append('foreign_threshold', '0.05');
+        formData.append('foreign_threshold', '0.5');
 
         if (activeTab === 'upload-tab') {
             if (!selectedFile) {
@@ -137,16 +148,77 @@ function displayResults(data) {
     document.getElementById('result-host').textContent = `${data.hostCount} (${data.hostPercent}%)`;
     document.getElementById('result-foreign').textContent = `${data.foreignCount} (${data.foreignPercent}%)`;
 
+    // Display candidate list with pagination
+    currentCandidates = data.candidates || [];
+    currentPage = 1;
+    renderCandidatePage(currentPage);
+
     // Render Charts
     renderPCA(data.pcaData);
-    renderHeatmap(data.heatmapData);
+    // renderHeatmap(data.heatmapData); // Removed
     renderBarChart(data.barData);
+}
+
+function renderCandidatePage(page) {
+    const container = document.getElementById('candidate-list');
+
+    if (!currentCandidates || currentCandidates.length === 0) {
+        container.innerHTML = '<p class="helper-text">No foreign gene candidates detected (P ≥ 0.5).</p>';
+        paginationControls.classList.add('hidden');
+        return;
+    }
+
+    // Slice data
+    const start = (page - 1) * ITEMS_PER_PAGE;
+    const end = start + ITEMS_PER_PAGE;
+    const items = currentCandidates.slice(start, end);
+    const totalPages = Math.ceil(currentCandidates.length / ITEMS_PER_PAGE);
+
+    // Create table
+    let html = `
+        <table class="candidate-table">
+            <thead>
+                <tr>
+                    <th>Rank</th>
+                    <th>Gene ID</th>
+                    <th>P(Foreign)</th>
+                    <th>Origin</th>
+                </tr>
+            </thead>
+            <tbody>
+    `;
+
+    items.forEach((c, i) => {
+        const prob = (c.Prob_Foreign * 100).toFixed(1);
+        const origin = c.BestDistance || 'unknown';
+        const globalRank = start + i + 1;
+        html += `
+            <tr>
+                <td>${globalRank}</td>
+                <td>${c.GeneID}</td>
+                <td><span class="prob-badge">${prob}%</span></td>
+                <td><span class="origin-badge ${origin}">${origin}</span></td>
+            </tr>
+        `;
+    });
+
+    html += '</tbody></table>';
+    container.innerHTML = html;
+
+    // Update controls
+    if (totalPages > 1) {
+        paginationControls.classList.remove('hidden');
+        pageInfo.textContent = `Page ${page} of ${totalPages}`;
+        prevBtn.disabled = page === 1;
+        nextBtn.disabled = page === totalPages;
+    } else {
+        paginationControls.classList.add('hidden');
+    }
 }
 
 // --- Chart Rendering (Chart.js) ---
 
 let pcaChartInstance = null;
-let heatmapChartInstance = null;
 let barChartInstance = null;
 
 function renderPCA(data) {
@@ -161,26 +233,26 @@ function renderPCA(data) {
                 {
                     label: 'Host Reference',
                     data: data.host,
-                    backgroundColor: 'rgba(0, 128, 128, 0.5)',
-                    pointRadius: 4
+                    backgroundColor: 'rgba(0, 128, 128, 0.4)',
+                    pointRadius: 3
                 },
                 {
-                    label: 'Donor Reference',
+                    label: 'Foreign Reference',
                     data: data.donor,
-                    backgroundColor: 'rgba(231, 76, 60, 0.5)',
-                    pointRadius: 4
+                    backgroundColor: 'rgba(231, 76, 60, 0.4)',
+                    pointRadius: 3
                 },
                 {
                     label: 'Input (Pred. Host)',
                     data: data.inputHost || [],
-                    backgroundColor: '#2ecc71',
+                    backgroundColor: '#27ae60',
                     pointRadius: 6,
                     pointStyle: 'triangle'
                 },
                 {
                     label: 'Input (Pred. Foreign)',
                     data: data.inputForeign || [],
-                    backgroundColor: '#9b59b6',
+                    backgroundColor: '#8e44ad',
                     pointRadius: 6,
                     pointStyle: 'triangle'
                 }
@@ -189,47 +261,16 @@ function renderPCA(data) {
         options: {
             responsive: true,
             maintainAspectRatio: false,
-            scales: {
-                x: { title: { display: true, text: 'PC1 (Codon Usage)' } },
-                y: { title: { display: true, text: 'PC2 (Codon Usage)' } }
-            }
-        }
-    });
-}
-
-function renderHeatmap(data) {
-    const ctx = document.getElementById('heatmapChart').getContext('2d');
-
-    if (heatmapChartInstance) heatmapChartInstance.destroy();
-
-    heatmapChartInstance = new Chart(ctx, {
-        type: 'line',
-        data: {
-            labels: data.map((_, i) => i),
-            datasets: [{
-                label: 'Foreign Probability',
-                data: data,
-                borderColor: '#e74c3c',
-                backgroundColor: 'rgba(231, 76, 60, 0.2)',
-                fill: true,
-                tension: 0.4
-            }]
-        },
-        options: {
-            responsive: true,
-            maintainAspectRatio: false,
-            scales: {
-                y: {
-                    beginAtZero: true,
-                    max: 1,
-                    title: { display: true, text: 'Probability (Foreign)' }
-                },
-                x: {
-                    title: { display: true, text: 'Gene Index' }
+            plugins: {
+                legend: {
+                    labels: {
+                        usePointStyle: true
+                    }
                 }
             },
-            plugins: {
-                legend: { display: false }
+            scales: {
+                x: { title: { display: true, text: 'PC1' } },
+                y: { title: { display: true, text: 'PC2' } }
             }
         }
     });
@@ -240,15 +281,32 @@ function renderBarChart(data) {
 
     if (barChartInstance) barChartInstance.destroy();
 
+    // Split data for legend purposes
+    const foreignData = data.map(d => d.prob >= 0.5 ? d.prob : null);
+    const hostData = data.map(d => d.prob < 0.5 ? d.prob : null);
+
     barChartInstance = new Chart(ctx, {
         type: 'bar',
         data: {
             labels: data.map(d => d.gene),
-            datasets: [{
-                label: 'Foreign Probability',
-                data: data.map(d => d.prob),
-                backgroundColor: data.map(d => d.prob > 0.5 ? '#e74c3c' : '#008080')
-            }]
+            datasets: [
+                {
+                    label: 'Likely Foreign (P ≥ 0.5)',
+                    data: foreignData,
+                    backgroundColor: '#e74c3c', // Red
+                    barPercentage: 1.0,
+                    categoryPercentage: 1.0,
+                    skipNull: true
+                },
+                {
+                    label: 'Likely Host (P < 0.5)',
+                    data: hostData,
+                    backgroundColor: '#008080', // Teal
+                    barPercentage: 1.0,
+                    categoryPercentage: 1.0,
+                    skipNull: true
+                }
+            ]
         },
         options: {
             responsive: true,
@@ -258,6 +316,24 @@ function renderBarChart(data) {
                     beginAtZero: true,
                     max: 1,
                     title: { display: true, text: 'Probability' }
+                },
+                x: {
+                    ticks: { display: false },
+                    title: { display: true, text: 'Genes' },
+                    stacked: true
+                }
+            },
+            plugins: {
+                legend: {
+                    display: true,
+                    position: 'top'
+                },
+                tooltip: {
+                    callbacks: {
+                        title: function (tooltipItems) {
+                            return tooltipItems[0].label;
+                        }
+                    }
                 }
             }
         }
